@@ -5,6 +5,7 @@
     render_name_map("Nowa Wieś", place_names, prng)   # every place with that name on OpenStreetMap
 
 Sources: KTS and SIMC (GUS registers), BDL (GUS population API) and PRNG (official adjectives, genitives, coordinates).
+Post codes: OpenStreetMap contributors (ODbL) and GeoNames (CC BY 4.0).
 Each one is downloaded once into the volume folder passed as volume_dir and read from there afterwards.
 """
 import difflib
@@ -13,8 +14,11 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import folium
@@ -30,6 +34,11 @@ _HELPER_DIR = str(Path(__file__).resolve().parent.parent / "undercover_cars")
 if _HELPER_DIR not in sys.path:
     sys.path.append(_HELPER_DIR)
 from road_maps import Legend, load_areas  # noqa: E402
+
+OSM_EXTRACT = "https://download.geofabrik.de/europe/poland-latest.osm.pbf"
+GEONAMES_ZIP = "https://download.geonames.org/export/zip/PL.zip"
+POST_CODE = re.compile(r"\d\d-\d\d\d")
+OTHER_CARRIERS = re.compile("inpost|orlen|dpd|dhl|gls")
 
 KTS_HEADER_ROWS = 3   # "KTS n" row, level description row, Kod/Nazwa/Nazwa dodatkowa row
 KTS_LAST_COLUMN = "R"  # 6 levels x 3 columns = A:R
@@ -555,6 +564,121 @@ def add_official_forms(places, simc, prng):
     return places.assign(gmina_adjective=places["teryt"].map(adjectives), genitive=places["simc"].map(prng["genitive"]))
 
 
+# ---------------------------------------------------------------- post codes
+
+def _download_in_pieces(url, path, piece=64 * 1024 * 1024):
+    """Download a large file, three pieces at a time; a failed piece is tried again."""
+    head = requests.head(url, timeout=60, allow_redirects=True)
+    head.raise_for_status()
+    url, size = head.url, int(head.headers["content-length"])  # "latest" may redirect: all pieces from one edition
+    with open(path, "wb") as f:
+        f.truncate(size)
+
+    def fetch(start):
+        end = min(start + piece, size) - 1
+        for attempt in range(5):
+            try:
+                resp = requests.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=120)
+                if resp.status_code == 206 and len(resp.content) == end - start + 1:
+                    with open(path, "r+b") as f:
+                        f.seek(start)
+                        f.write(resp.content)
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(3 * (attempt + 1))
+        raise RuntimeError(f"Could not download bytes {start}-{end} of {url}.")
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(fetch, range(0, size, piece)))
+
+
+def _extract_osm_addresses(codes_csv, offices_csv):
+    """Count the addresses of every place and post code in OpenStreetMap, and list the Poczta Polska offices."""
+    import osmium  # needed only here, so the other notebooks do not have to install it
+
+    counts, offices = Counter(), []
+    with tempfile.TemporaryDirectory() as folder:
+        extract = f"{folder}/poland.osm.pbf"
+        _download_in_pieces(OSM_EXTRACT, extract)
+        for item in osmium.FileProcessor(extract).with_filter(osmium.filter.KeyFilter("addr:postcode")):
+            tags = item.tags
+            code = tags["addr:postcode"].strip()
+            if not POST_CODE.fullmatch(code):
+                continue
+            if "addr:city:simc" in tags:
+                counts[tags["addr:city:simc"].strip().zfill(7), code] += 1
+            if tags.get("amenity") == "post_office":
+                label = " ".join(tags.get(key, "") for key in ("name", "operator", "brand")).lower()
+                town = tags.get("addr:city") or tags.get("addr:place")
+                if town and "poczt" in label and not OTHER_CARRIERS.search(label):
+                    offices.append((code, town))
+    pd.DataFrame([(*key, n) for key, n in counts.items()], columns=["simc", "post_code", "addresses"]).to_csv(codes_csv, index=False)
+    pd.DataFrame(offices, columns=["post_code", "town"]).to_csv(offices_csv, index=False)
+
+
+def load_post_data(volume_dir):
+    """Three tables for add_post_codes: addresses per SIMC id and post code, post offices, and GeoNames post codes.
+
+    The first run reads the OpenStreetMap extract of Poland (2 GB, about 4 minutes) and keeps only two small files in
+    the volume. Delete osm_post_codes.csv, osm_post_offices.csv and GeoNames_PL.zip there to get newer data.
+    """
+    codes_csv, offices_csv = f"{volume_dir}/osm_post_codes.csv", f"{volume_dir}/osm_post_offices.csv"
+    if not (os.path.exists(codes_csv) and os.path.exists(offices_csv)):
+        _extract_osm_addresses(codes_csv, offices_csv)
+    geonames_zip = f"{volume_dir}/GeoNames_PL.zip"
+    if not os.path.exists(geonames_zip):
+        resp = requests.get(GEONAMES_ZIP, timeout=120)
+        resp.raise_for_status()
+        with open(geonames_zip, "wb") as f:
+            f.write(resp.content)
+    with zipfile.ZipFile(geonames_zip) as z, z.open("PL.txt") as f:  # columns: code, place, TERYT gmina code
+        geonames = pd.read_csv(f, sep="\t", header=None, dtype=str, usecols=[1, 2, 8])
+    geonames.columns = ["post_code", "name", "gmina_id"]
+    return pd.read_csv(codes_csv, dtype={"simc": str}), pd.read_csv(offices_csv), geonames
+
+
+def add_post_codes(place_names, post_codes, post_offices, geonames):
+    """Add post_code, post_code_count, post_code_source, post_office and post_office_basis.
+
+    A place gets the code that most of its addresses have in OpenStreetMap. GeoNames, matched by name and gmina, fills
+    in the places without such addresses. No open register names the post office of a code, so the town is worked out:
+    a city that uses the code, or else the town of a mapped post office, the gmina seat, the place with most addresses.
+    """
+    columns = ["simc", "name", "place_type", "gmina"]
+    used = post_codes.merge(place_names[columns], on="simc").sort_values(["addresses", "post_code"], ascending=[False, True])
+    simc = place_names["simc"]
+    code = simc.map(used.drop_duplicates("simc").set_index("simc")["post_code"])
+    count = simc.map(used[used["addresses"] >= 3].groupby("simc").size()).fillna(1)  # 1-2 addresses are often typos
+    in_osm = code.notna()
+
+    keys = pd.MultiIndex.from_arrays([place_names["name"], place_names["teryt"].str[:6]])
+    backup = geonames.groupby(["name", "gmina_id"])["post_code"].agg(["min", "nunique"]).reindex(keys).set_index(place_names.index)
+    code = code.where(in_osm, backup["min"])
+    # Many addresses in big cities have no SIMC id in OpenStreetMap, so a city gets the higher of the two counts
+    low = ~in_osm | ((place_names["place_type"] == "miasto") & (backup["nunique"] > count))
+    count = count.mask(low, backup["nunique"])
+    source = pd.Series("OpenStreetMap", place_names.index).where(in_osm, "GeoNames").where(code.notna())
+
+    only_geonames = place_names.loc[~in_osm & code.notna(), columns].assign(post_code=code, addresses=1)
+    used = pd.concat([used, only_geonames])
+    common = used[used["addresses"] / used.groupby("post_code")["addresses"].transform("sum") >= 0.05]
+    seat = common["gmina"].str.replace(r"\s*\(.*\)", "", regex=True)
+    mapped = post_offices[post_offices["town"].isin(place_names["name"])].rename(columns={"town": "name"})
+    mapped = mapped.value_counts(["post_code", "name"]).reset_index()
+    towns = {}
+    for basis, rows in [  # a later step replaces the earlier ones
+        ("most addresses", used), ("gmina seat", common[common["name"] == seat]),
+        ("mapped post office", mapped), ("city", common[common["place_type"] == "miasto"]),
+    ]:
+        towns.update({c: (name, basis) for c, name in rows.drop_duplicates("post_code")[["post_code", "name"]].itertuples(index=False)})
+    office = code.map(towns)
+    return place_names.assign(
+        post_code=code, post_code_count=count.astype("Int64"), post_code_source=source,
+        post_office=office.str[0], post_office_basis=office.str[1],
+    )
+
+
 # ---------------------------------------------------------------- saving
 
 def save_table(df, full_name, comment, column_comments):
@@ -590,7 +714,7 @@ class PlaceLayer(MacroElement):
                 });
                 point.on("mouseover", function () {  // open towards the middle of the map, so nothing is cut off
                     var c = map.latLngToContainerPoint(at), size = map.getSize(), r = p.radius;
-                    var side = c.x < 150 ? "right" : c.x > size.x - 150 ? "left" : c.y < 170 ? "bottom" : "top";
+                    var side = c.x < 150 ? "right" : c.x > size.x - 150 ? "left" : c.y < 200 ? "bottom" : "top";
                     var tip = point.getTooltip().options;
                     tip.direction = side;
                     tip.offset = L.point({right: [r, 0], left: [-r, 0], bottom: [0, r], top: [0, -r]}[side]);
@@ -688,11 +812,19 @@ def _name_legend(name, points):
     return Legend(f"{title}{rows}{note}", 250, 1.4)
 
 
+def _post_code_text(p):
+    code, count = getattr(p, "post_code", None), getattr(p, "post_code_count", None)
+    if pd.isna(code):
+        return "not known"
+    return f"{code} (+{int(count) - 1:,} more)" if count > 1 else code
+
+
 def _details_card(p, color):
     """Bold key: regular value pairs describing one place, with the colour of its point on the left."""
-    population = "no own census figure" if pd.isna(p.population) else f"{p.population:,} ({p.population_year})"
+    population = "no own census figure" if pd.isna(p.population) else f"{int(p.population):,} ({int(p.population_year)})"
     facts = {
-        "Proposed Name": p.proposed_name, "Current Name": p.name, "Voivodeship": p.voivodeship,
+        "Proposed Name": p.proposed_name, "Current Name": p.name, "SIMC": p.simc,
+        "Post Code": _post_code_text(p), "Voivodeship": p.voivodeship,
         "Powiat": p.powiat, "Gmina": p.gmina, "Population": population,
     }
     rows = "".join(
@@ -706,12 +838,15 @@ def _details_card(p, color):
     )
 
 
-def render_name_map(name, place_names, prng, height=850):
+def render_name_map(name, place_names, prng=None, height=850):
     """Show every city and village called name on OpenStreetMap, labelled with its proposed name.
 
-    name: e.g. "Nowa Wieś". place_names: result of name_villages. prng: result of load_prng. height: in pixels.
+    name: e.g. "Nowa Wieś". place_names: result of name_villages with prng, the result of load_prng, or the saved
+    places table, which already has the coordinates. height: in pixels.
     """
-    points = _find_places(name, place_names).sort_values("population_rank").join(prng[["lat", "lon"]], on="simc")
+    points = _find_places(name, place_names).sort_values("population_rank")
+    if prng is not None:
+        points = points.join(prng[["lat", "lon"]], on="simc")
     without = points["lat"].isna()
     if without.any():
         print(f"No coordinates for: {', '.join(points.loc[without, 'proposed_name'])}")

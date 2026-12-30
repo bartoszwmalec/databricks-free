@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repeated place names in Poland</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { height: __HEIGHT__; display: flex; overflow: hidden; color: #222; background: #fff; font: 14px/1.4 system-ui, "Segoe UI", sans-serif; }
+  aside { flex: 0 0 270px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #d5d9de; }
+  .tools { padding: 12px; border-bottom: 1px solid #d5d9de; }
+  h1 { margin: 0 0 8px; font-size: 16px; }
+  input, select { width: 100%; padding: 7px 9px; border: 1px solid #8a929c; border-radius: 6px; background: #fff; color: inherit; font: inherit; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: #555; font-size: 13px; }
+  .row select { width: auto; margin-left: auto; padding: 4px 6px; }
+  #list { flex: 1; min-height: 0; margin: 0; padding: 4px; overflow-y: auto; }
+  #list button { display: flex; width: 100%; justify-content: space-between; gap: 12px; padding: 6px 10px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  #list button[hidden] { display: none; }
+  #list button:hover { background: #eef2f7; }
+  #list button[aria-current] { background: #1a73e8; color: #fff; }
+  #list span:last-child { font-variant-numeric: tabular-nums; opacity: .8; }
+  #none { padding: 12px 14px; color: #555; }
+  :focus-visible { outline: 2px solid #1a73e8; outline-offset: 1px; }
+  #map { flex: 1; min-width: 0; min-height: 0; }
+  .legend { max-width: 230px; padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,.95); box-shadow: 0 1px 4px rgba(0,0,0,.35); font: 12px/1.4 sans-serif; }
+  .legend div { margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; }
+  .legend .note { color: #555; }
+  .card { padding: 2px 4px 2px 10px; border-left: 4px solid; }
+  .card table { border-collapse: collapse; color: #222; font: 12px/1.5 sans-serif; }
+  .card th { padding: 1px 12px 1px 0; text-align: left; vertical-align: top; white-space: nowrap; font-weight: bold; }
+  .card td { padding: 1px 0; white-space: nowrap; }
+  .label { position: absolute; left: 0; top: 0; padding: 0 3px; border-radius: 3px; color: #222; background: rgba(255,255,255,.92); box-shadow: 0 1px 2px rgba(0,0,0,.4); font: 11px/15px sans-serif; white-space: nowrap; }
+  @media (max-width: 640px) {
+    main { flex-direction: column; }
+    aside { flex: 0 0 38%; border-right: 0; border-bottom: 1px solid #d5d9de; }
+    .legend .note { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+<aside>
+  <div class="tools">
+    <h1>Repeated place names</h1>
+    <input id="search" type="search" placeholder="Search, e.g. Zawada" aria-label="Search names" autocomplete="off">
+    <div class="row"><span id="found" aria-live="polite"></span>
+      <select id="sort" aria-label="Sort names"><option value="count">Most frequent</option><option value="name">A–Z</option></select></div>
+  </div>
+  <div id="none" hidden>No repeated name matches. Names that occur only once are not listed.</div>
+  <nav id="list" aria-label="Repeated names"></nav>
+</aside>
+<div id="map"></div>
+</main>
+<script>
+(function () {
+  var DATA = __DATA__;   // {start, borders, names: [[name, [[proposed, basis, voivodeship, powiat, gmina, population, year, lat, lon, simc, post code, number of codes], ...]], ...]}
+  var BASES = [["keeps its name", "#d93025"], ["named after the voivodeship", "#1a73e8"], ["named after the powiat", "#188038"], ["named after the gmina", "#9334e6"]];
+  var byId = function (id) { return document.getElementById(id); };
+  var list = byId("list"), search = byId("search"), collator = new Intl.Collator("pl");
+
+  function esc(value) {
+    return String(value).replace(/[&<>"]/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]; });
+  }
+  function fold(text) {   // "Dąbrówka" -> "dabrowka", so names can be typed without Polish letters
+    return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").trim();
+  }
+
+  // ---- map
+  var map = L.map("map", {zoomSnap: 0.25}).setView([52, 19.3], 6), box = map.getContainer();
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, post codes also from <a href="https://www.geonames.org">GeoNames</a>'}).addTo(map);
+  L.geoJSON(DATA.borders, {interactive: false, style: {color: "#444", weight: 1.5, dashArray: "6 4", fillOpacity: 0}}).addTo(map);
+  var layer = L.layerGroup().addTo(map), labels = [], bounds = null, touched = false;
+  var legend = L.control({position: "topright"});
+  legend.onAdd = function () { this.el = L.DomUtil.create("div", "legend"); L.DomEvent.disableClickPropagation(this.el); return this.el; };
+  legend.addTo(map);
+
+  function card(name, p) {
+    var population = p[5] === null ? "no own census figure" : p[5].toLocaleString("en-US") + " (" + p[6] + ")";
+    var code = p[10] === null ? "not known" : p[11] > 1 ? p[10] + " (+" + (p[11] - 1).toLocaleString("en-US") + " more)" : p[10];
+    var facts = [["Proposed Name", p[0]], ["Current Name", name], ["SIMC", p[9]], ["Post Code", code], ["Voivodeship", p[2]], ["Powiat", p[3]], ["Gmina", p[4]], ["Population", population]];
+    return '<div class="card" style="border-color:' + BASES[p[1]][1] + '"><table>' + facts.map(function (f) {
+      return "<tr><th>" + f[0] + ":</th><td>" + esc(f[1]) + "</td></tr>";
+    }).join("") + "</table></div>";
+  }
+
+  function addPlace(name, p, first) {
+    var at = [p[7], p[8]], r = first ? 7 : 5, gap = r + 3, details = card(name, p);
+    var point = L.circleMarker(at, {radius: r, color: "#fff", weight: 1.5, fillColor: BASES[p[1]][1], fillOpacity: 0.95});
+    point.on("mouseover", function () {   // open towards the middle of the map, so nothing is cut off
+      var c = map.latLngToContainerPoint(at), size = map.getSize(), tip = point.getTooltip().options;
+      var side = c.x < 150 ? "right" : c.x > size.x - 150 ? "left" : c.y < 200 ? "bottom" : "top";
+      tip.direction = side;
+      tip.offset = L.point({right: [r, 0], left: [-r, 0], bottom: [0, r], top: [0, -r]}[side]);
+    });
+    point.bindTooltip(details, {opacity: 1}).bindPopup(details, {maxWidth: 360});
+    point.on("popupopen", function () { point.closeTooltip(); });
+    point.on("tooltipopen", function () { if (point.isPopupOpen()) { point.closeTooltip(); } });
+    point.addTo(layer);
+    var icon = L.divIcon({className: "", iconSize: [0, 0], html: '<div class="label">' + esc(p[0]) + "</div>"});
+    var label = L.marker(at, {interactive: false, keyboard: false, icon: icon}).addTo(layer);
+    labels.push({point: point, el: label.getElement().firstChild, sides: [
+      "translate(" + gap + "px, -50%)", "translate(calc(-100% - " + gap + "px), -50%)",
+      "translate(-50%, calc(-100% - " + gap + "px))", "translate(-50%, " + gap + "px)"
+    ]});
+  }
+
+  function overlaps(a, b) { return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top; }
+  function placeLabels() {   // each label on the first free side of its point; those that do not fit wait for a closer zoom
+    var frame = box.getBoundingClientRect(), taken = [];
+    var points = labels.map(function (l) {
+      var c = map.latLngToContainerPoint(l.point.getLatLng()), r = l.point.getRadius(), x = frame.left + c.x, y = frame.top + c.y;
+      return {left: x - r, right: x + r, top: y - r, bottom: y + r};
+    });
+    labels.forEach(function (l) {
+      var found = [points, []].some(function (avoid) {
+        return l.sides.some(function (side) {
+          l.el.style.transform = side;
+          var r = l.el.getBoundingClientRect();
+          var ok = r.left >= frame.left && r.right <= frame.right && r.top >= frame.top && r.bottom <= frame.bottom &&
+            !taken.concat(avoid).some(function (o) { return overlaps(r, o); });
+          if (ok) { taken.push(r); }
+          return ok;
+        });
+      });
+      l.el.style.visibility = found ? "visible" : "hidden";
+    });
+  }
+  function fit() {
+    if (bounds && box.clientWidth && box.clientHeight) { map.fitBounds(bounds, {maxZoom: 12, padding: [30, 30], animate: false}); }
+    setTimeout(placeLabels, 80);
+  }
+  map.on("zoomend moveend", function () { setTimeout(placeLabels, 60); });
+  ["pointerdown", "wheel", "keydown"].forEach(function (e) {
+    box.addEventListener(e, function () { touched = true; }, {capture: true, passive: true});
+  });
+  new ResizeObserver(function () { map.invalidateSize({animate: false}); if (!touched) { fit(); } else { placeLabels(); } }).observe(box);
+
+  function show(name, places) {
+    map.closePopup();
+    layer.clearLayers();
+    labels = [];
+    touched = false;
+    var located = places.filter(function (p) { return p[7] !== null; });
+    var missing = places.filter(function (p) { return p[7] === null; });
+    located.forEach(function (p) { addPlace(name, p, p === places[0]); });
+    bounds = located.length ? L.latLngBounds(located.map(function (p) { return [p[7], p[8]]; })) : null;
+    legend.el.innerHTML = "<b>" + esc(name) + "</b>: " + places.length + " places" + BASES.map(function (b, i) {
+      var n = places.filter(function (p) { return p[1] === i; }).length;
+      return n ? '<div><i style="background:' + b[1] + '"></i>' + b[0] + " (" + n + ")</div>" : "";
+    }).join("") + (missing.length ? '<div>Not on the map, no coordinates: ' + missing.map(function (p) { return esc(p[0]); }).join(", ") + "</div>" : "") +
+      '<div class="note">Zoom in to see all labels. Point at a place for details, click to pin them.</div>';
+    fit();
+  }
+
+  // ---- list
+  var entries = DATA.names.map(function (n) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.innerHTML = "<span>" + esc(n[0]) + "</span><span>" + n[1].length + "</span>";
+    var entry = {name: n[0], places: n[1], key: fold(n[0]), button: button};
+    button.addEventListener("click", function () { select(entry); });
+    return entry;
+  });
+  var current = null;
+  function select(entry) {
+    if (current) { current.button.removeAttribute("aria-current"); }
+    current = entry;
+    entry.button.setAttribute("aria-current", "true");
+    show(entry.name, entry.places);
+  }
+  function sort() {
+    var byCount = byId("sort").value === "count";
+    entries.sort(function (a, b) { return (byCount ? b.places.length - a.places.length : 0) || collator.compare(a.name, b.name); });
+    list.append.apply(list, entries.map(function (e) { return e.button; }));
+    list.scrollTop = 0;
+  }
+  function filter() {
+    var text = fold(search.value), found = 0;
+    entries.forEach(function (e) { var ok = e.key.indexOf(text) >= 0; e.button.hidden = !ok; found += ok; });
+    byId("found").textContent = found.toLocaleString("en-US") + (found === 1 ? " name" : " names");
+    byId("none").hidden = found > 0;
+    list.scrollTop = 0;
+  }
+  search.addEventListener("input", filter);
+  search.addEventListener("keydown", function (e) {   // Enter opens the exact match, or else the first one
+    if (e.key !== "Enter") { return; }
+    var visible = entries.filter(function (x) { return !x.button.hidden; }), text = fold(search.value);
+    var hit = visible.find(function (x) { return x.key === text; }) || visible[0];
+    if (hit) { select(hit); hit.button.scrollIntoView({block: "nearest"}); }
+  });
+  byId("sort").addEventListener("change", sort);
+
+  sort();
+  filter();
+  var start = entries.find(function (e) { return e.name === DATA.start; }) || entries[0];
+  if (start) { select(start); list.scrollTop = Math.max(0, start.button.offsetTop - list.offsetTop - 80); }
+})();
+</script>
+</body>
+</html>
