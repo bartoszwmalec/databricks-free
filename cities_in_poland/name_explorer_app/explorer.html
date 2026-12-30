@@ -3,29 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Repeated place names in Poland</title>
+<title>Place names in Poland</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; }
   main { height: __HEIGHT__; display: flex; overflow: hidden; color: #222; background: #fff; font: 14px/1.4 system-ui, "Segoe UI", sans-serif; }
-  aside { flex: 0 0 270px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #d5d9de; }
+  aside { flex: 0 0 280px; display: flex; flex-direction: column; min-height: 0; border-right: 1px solid #d5d9de; }
   .tools { padding: 12px; border-bottom: 1px solid #d5d9de; }
   h1 { margin: 0 0 8px; font-size: 16px; }
-  input, select { width: 100%; padding: 7px 9px; border: 1px solid #8a929c; border-radius: 6px; background: #fff; color: inherit; font: inherit; }
-  .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: #555; font-size: 13px; }
+  #search, select { width: 100%; padding: 7px 9px; border: 1px solid #8a929c; border-radius: 6px; background: #fff; color: inherit; font: inherit; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
   .row select { width: auto; margin-left: auto; padding: 4px 6px; }
-  #list { flex: 1; min-height: 0; margin: 0; padding: 4px; overflow-y: auto; }
-  #list button { display: flex; width: 100%; justify-content: space-between; gap: 12px; padding: 6px 10px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-  #list button[hidden] { display: none; }
+  .row input { width: 16px; height: 16px; margin: 0; }
+  #found { margin-left: auto; color: #555; }
+  #list { position: relative; flex: 1; min-height: 0; overflow-y: auto; }
+  #rows { position: relative; }
+  #list button { position: absolute; left: 0; right: 0; height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 28px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  #list button span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #list button span:last-child { margin-left: auto; font-variant-numeric: tabular-nums; opacity: .8; white-space: nowrap; }
   #list button:hover { background: #eef2f7; }
   #list button[aria-current] { background: #1a73e8; color: #fff; }
-  #list span:last-child { font-variant-numeric: tabular-nums; opacity: .8; }
+  #list .group { padding-left: 10px; border-bottom: 1px solid #d5d9de; background: #f3f5f8; font-weight: 600; }
+  #list .group:hover { background: #e6eaf0; }
+  #list .group span:last-child { font-weight: 400; }
+  #list .group::before { content: ""; flex: none; width: 0; height: 0; border: 5px solid transparent; border-left-color: #555; margin-right: -2px; }
+  #list .group[aria-expanded=true]::before { transform: rotate(90deg) translate(2px, 2px); }
+  #list #pinned { position: sticky; top: 0; width: 100%; z-index: 1; }
+  #list #pinned[hidden] { display: none; }
   #none { padding: 12px 14px; color: #555; }
-  :focus-visible { outline: 2px solid #1a73e8; outline-offset: 1px; }
+  :focus-visible { outline: 2px solid #1a73e8; outline-offset: -2px; }
   #map { flex: 1; min-width: 0; min-height: 0; }
   .legend { max-width: 230px; padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,.95); box-shadow: 0 1px 4px rgba(0,0,0,.35); font: 12px/1.4 sans-serif; }
+  .legend summary { cursor: pointer; }
   .legend div { margin-top: 4px; }
   .legend i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; }
   .legend .note { color: #555; }
@@ -36,8 +47,9 @@
   .label { position: absolute; left: 0; top: 0; padding: 0 3px; border-radius: 3px; color: #222; background: rgba(255,255,255,.92); box-shadow: 0 1px 2px rgba(0,0,0,.4); font: 11px/15px sans-serif; white-space: nowrap; }
   @media (max-width: 640px) {
     main { flex-direction: column; }
-    aside { flex: 0 0 38%; border-right: 0; border-bottom: 1px solid #d5d9de; }
-    .legend .note { display: none; }
+    aside { flex: 0 0 46%; border-right: 0; border-bottom: 1px solid #d5d9de; }
+    .tools { padding: 8px 12px; }
+    h1 { display: none; }
   }
 </style>
 </head>
@@ -45,29 +57,35 @@
 <main>
 <aside>
   <div class="tools">
-    <h1>Repeated place names</h1>
+    <h1>Place names in Poland</h1>
     <input id="search" type="search" placeholder="Search, e.g. Zawada" aria-label="Search names" autocomplete="off">
-    <div class="row"><span id="found" aria-live="polite"></span>
-      <select id="sort" aria-label="Sort names"><option value="count">Most frequent</option><option value="name">A–Z</option></select></div>
+    <div class="row"><label for="grouping">Group by</label>
+      <select id="grouping"><option value="count">Number of places</option><option value="letter">First letter</option></select></div>
+    <div class="row"><input id="unique" type="checkbox"><label for="unique">Show unique as well</label><span id="found" aria-live="polite"></span></div>
   </div>
-  <div id="none" hidden>No repeated name matches. Names that occur only once are not listed.</div>
-  <nav id="list" aria-label="Repeated names"></nav>
+  <div id="none" hidden></div>
+  <nav id="list" aria-label="Names"><button type="button" id="pinned" class="group" aria-expanded="true" hidden></button><div id="rows"></div></nav>
 </aside>
 <div id="map"></div>
 </main>
 <script>
 (function () {
-  var DATA = __DATA__;   // {start, borders, names: [[name, [[proposed, basis, voivodeship, powiat, gmina, population, year, lat, lon, simc, post code, number of codes], ...]], ...]}
+  // {start, borders, gminas: [[gmina, powiat, voivodeship], ...], names: [[name, [place, ...]], ...]}
+  // place: [proposed name (0 = same as name), basis, gmina number, population, year, lat, lon, simc, post code, number of codes]
+  var DATA = __DATA__;
   var BASES = [["keeps its name", "#d93025"], ["named after the voivodeship", "#1a73e8"], ["named after the powiat", "#188038"], ["named after the gmina", "#9334e6"]];
+  var BANDS = [[50, "50 or more places"], [20, "20\u201349 places"], [10, "10\u201319 places"], [5, "5\u20139 places"], [3, "3\u20134 places"], [2, "2 places"], [1, "Unique names"]];
+  var ROW = 30;   // height of a list row in pixels, as in the style above
   var byId = function (id) { return document.getElementById(id); };
-  var list = byId("list"), search = byId("search"), collator = new Intl.Collator("pl");
+  var list = byId("list"), rows = byId("rows"), pinned = byId("pinned"), search = byId("search"), collator = new Intl.Collator("pl");
 
   function esc(value) {
     return String(value).replace(/[&<>"]/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]; });
   }
-  function fold(text) {   // "Dąbrówka" -> "dabrowka", so names can be typed without Polish letters
-    return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").trim();
+  function fold(text) {   // "D\u0105br\u00f3wka" -> "dabrowka", so names can be typed without Polish letters
+    return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\u0142/g, "l").trim();
   }
+  function amount(n, one, many) { return n.toLocaleString("en-US") + " " + (n === 1 ? one : many); }
 
   // ---- map
   var map = L.map("map", {zoomSnap: 0.25}).setView([52, 19.3], 6), box = map.getContainer();
@@ -75,20 +93,27 @@
   L.geoJSON(DATA.borders, {interactive: false, style: {color: "#444", weight: 1.5, dashArray: "6 4", fillOpacity: 0}}).addTo(map);
   var layer = L.layerGroup().addTo(map), labels = [], bounds = null, touched = false;
   var legend = L.control({position: "topright"});
-  legend.onAdd = function () { this.el = L.DomUtil.create("div", "legend"); L.DomEvent.disableClickPropagation(this.el); return this.el; };
+  legend.onAdd = function () {
+    this.el = L.DomUtil.create("details", "legend");
+    this.el.open = box.clientWidth > 500;   // closed on a phone, where it would cover the points
+    this.el.innerHTML = "<summary></summary><div></div>";
+    L.DomEvent.disableClickPropagation(this.el);
+    return this.el;
+  };
   legend.addTo(map);
 
   function card(name, p) {
-    var population = p[5] === null ? "no own census figure" : p[5].toLocaleString("en-US") + " (" + p[6] + ")";
-    var code = p[10] === null ? "not known" : p[11] > 1 ? p[10] + " (+" + (p[11] - 1).toLocaleString("en-US") + " more)" : p[10];
-    var facts = [["Proposed Name", p[0]], ["Current Name", name], ["SIMC", p[9]], ["Post Code", code], ["Voivodeship", p[2]], ["Powiat", p[3]], ["Gmina", p[4]], ["Population", population]];
+    var unit = DATA.gminas[p[2]];
+    var population = p[3] === null ? "no own census figure" : p[3].toLocaleString("en-US") + " (" + p[4] + ")";
+    var code = p[8] === null ? "not known" : p[9] > 1 ? p[8] + " (+" + (p[9] - 1).toLocaleString("en-US") + " more)" : p[8];
+    var facts = [["Proposed Name", p[0] || name], ["Current Name", name], ["SIMC", p[7]], ["Post Code", code], ["Voivodeship", unit[2]], ["Powiat", unit[1]], ["Gmina", unit[0]], ["Population", population]];
     return '<div class="card" style="border-color:' + BASES[p[1]][1] + '"><table>' + facts.map(function (f) {
       return "<tr><th>" + f[0] + ":</th><td>" + esc(f[1]) + "</td></tr>";
     }).join("") + "</table></div>";
   }
 
   function addPlace(name, p, first) {
-    var at = [p[7], p[8]], r = first ? 7 : 5, gap = r + 3, details = card(name, p);
+    var at = [p[5], p[6]], r = first ? 7 : 5, gap = r + 3, details = card(name, p);
     var point = L.circleMarker(at, {radius: r, color: "#fff", weight: 1.5, fillColor: BASES[p[1]][1], fillOpacity: 0.95});
     point.on("mouseover", function () {   // open towards the middle of the map, so nothing is cut off
       var c = map.latLngToContainerPoint(at), size = map.getSize(), tip = point.getTooltip().options;
@@ -100,7 +125,7 @@
     point.on("popupopen", function () { point.closeTooltip(); });
     point.on("tooltipopen", function () { if (point.isPopupOpen()) { point.closeTooltip(); } });
     point.addTo(layer);
-    var icon = L.divIcon({className: "", iconSize: [0, 0], html: '<div class="label">' + esc(p[0]) + "</div>"});
+    var icon = L.divIcon({className: "", iconSize: [0, 0], html: '<div class="label">' + esc(p[0] || name) + "</div>"});
     var label = L.marker(at, {interactive: false, keyboard: false, icon: icon}).addTo(layer);
     labels.push({point: point, el: label.getElement().firstChild, sides: [
       "translate(" + gap + "px, -50%)", "translate(calc(-100% - " + gap + "px), -50%)",
@@ -144,60 +169,134 @@
     layer.clearLayers();
     labels = [];
     touched = false;
-    var located = places.filter(function (p) { return p[7] !== null; });
-    var missing = places.filter(function (p) { return p[7] === null; });
+    var located = places.filter(function (p) { return p[5] !== null; });
+    var missing = places.filter(function (p) { return p[5] === null; });
     located.forEach(function (p) { addPlace(name, p, p === places[0]); });
-    bounds = located.length ? L.latLngBounds(located.map(function (p) { return [p[7], p[8]]; })) : null;
-    legend.el.innerHTML = "<b>" + esc(name) + "</b>: " + places.length + " places" + BASES.map(function (b, i) {
+    bounds = located.length ? L.latLngBounds(located.map(function (p) { return [p[5], p[6]]; })) : null;
+    legend.el.firstChild.innerHTML = "<b>" + esc(name) + "</b>: " + amount(places.length, "place", "places");
+    legend.el.lastChild.innerHTML = BASES.map(function (b, i) {
       var n = places.filter(function (p) { return p[1] === i; }).length;
       return n ? '<div><i style="background:' + b[1] + '"></i>' + b[0] + " (" + n + ")</div>" : "";
-    }).join("") + (missing.length ? '<div>Not on the map, no coordinates: ' + missing.map(function (p) { return esc(p[0]); }).join(", ") + "</div>" : "") +
+    }).join("") + (missing.length ? "<div>Not on the map, no coordinates: " + missing.map(function (p) { return esc(p[0] || name); }).join(", ") + "</div>" : "") +
       '<div class="note">Zoom in to see all labels. Point at a place for details, click to pin them.</div>';
     fit();
   }
 
-  // ---- list
-  var entries = DATA.names.map(function (n) {
-    var button = document.createElement("button");
-    button.type = "button";
-    button.innerHTML = "<span>" + esc(n[0]) + "</span><span>" + n[1].length + "</span>";
-    var entry = {name: n[0], places: n[1], key: fold(n[0]), button: button};
-    button.addEventListener("click", function () { select(entry); });
-    return entry;
-  });
-  var current = null;
-  function select(entry) {
-    if (current) { current.button.removeAttribute("aria-current"); }
-    current = entry;
-    entry.button.setAttribute("aria-current", "true");
-    show(entry.name, entry.places);
+  // ---- list: collapsible groups; only the rows on screen are in the page, so tens of thousands of names stay fast
+  var entries = DATA.names.map(function (n) { return {name: n[0], places: n[1], key: fold(n[0])}; });
+  var current = null, open = {}, items = [], shown = [];
+
+  function groupOf(entry) {
+    if (byId("grouping").value === "letter") { return entry.name[0].toUpperCase(); }
+    return BANDS.find(function (b) { return entry.places.length >= b[0]; })[1];
   }
   function sort() {
-    var byCount = byId("sort").value === "count";
+    var byCount = byId("grouping").value === "count";
     entries.sort(function (a, b) { return (byCount ? b.places.length - a.places.length : 0) || collator.compare(a.name, b.name); });
-    list.append.apply(list, entries.map(function (e) { return e.button; }));
-    list.scrollTop = 0;
   }
-  function filter() {
-    var text = fold(search.value), found = 0;
-    entries.forEach(function (e) { var ok = e.key.indexOf(text) >= 0; e.button.hidden = !ok; found += ok; });
-    byId("found").textContent = found.toLocaleString("en-US") + (found === 1 ? " name" : " names");
-    byId("none").hidden = found > 0;
-    list.scrollTop = 0;
+  function build() {   // items: group headers and the names of the open groups; a search opens every group with a match
+    var text = fold(search.value), unique = byId("unique").checked, groups = new Map();
+    shown = entries.filter(function (e) { return (unique || e.places.length > 1) && e.key.indexOf(text) >= 0; });
+    shown.forEach(function (e) {
+      var g = groupOf(e);
+      if (!groups.has(g)) { groups.set(g, []); }
+      groups.get(g).push(e);
+    });
+    items = [];
+    groups.forEach(function (members, title) {
+      var isOpen = text ? open[title] !== false : !!open[title];
+      items.push({title: title, size: members.length, open: isOpen});
+      if (isOpen) { members.forEach(function (e) { items.push(e); }); }
+    });
+    byId("found").textContent = amount(shown.length, "name", "names");
+    byId("none").hidden = shown.length > 0;
+    byId("none").textContent = unique ? "No name matches." : "No repeated name matches. Tick \u201cShow unique as well\u201d to search all names.";
+    rows.style.height = items.length * ROW + "px";
+    draw();
   }
-  search.addEventListener("input", filter);
-  search.addEventListener("keydown", function (e) {   // Enter opens the exact match, or else the first one
-    if (e.key !== "Enter") { return; }
-    var visible = entries.filter(function (x) { return !x.button.hidden; }), text = fold(search.value);
-    var hit = visible.find(function (x) { return x.key === text; }) || visible[0];
-    if (hit) { select(hit); hit.button.scrollIntoView({block: "nearest"}); }
+  function fill(button, item) {
+    if (item.title) {
+      button.className = "group";
+      button.setAttribute("aria-expanded", item.open);
+      button.innerHTML = "<span>" + esc(item.title) + "</span><span>" + amount(item.size, "name", "names") + "</span>";
+      button.onclick = function () { toggle(item); };
+    } else {
+      if (item === current) { button.setAttribute("aria-current", "true"); }
+      button.innerHTML = "<span>" + esc(item.name) + "</span><span>" + (item.places.length > 1 ? item.places.length : "") + "</span>";
+      button.onclick = function () { select(item); };
+    }
+  }
+  function draw() {
+    var top = list.scrollTop, first = Math.max(0, Math.floor(top / ROW) - 5), last = Math.min(items.length, Math.ceil((top + list.clientHeight) / ROW) + 5);
+    var part = document.createDocumentFragment();
+    for (var i = first; i < last; i++) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.style.top = i * ROW + "px";
+      fill(button, items[i]);
+      part.append(button);
+    }
+    rows.replaceChildren(part);
+    var at = Math.min(items.length - 1, Math.floor(top / ROW));   // the header of the group being scrolled stays in sight
+    while (at > 0 && !items[at].title) { at--; }
+    pinned.hidden = !(items.length && items[at].open && top > at * ROW);
+    if (!pinned.hidden) { fill(pinned, items[at]); }
+    rows.style.marginTop = pinned.hidden ? "0" : -ROW + "px";
+  }
+  function toggle(group) {
+    var index = items.indexOf(group);
+    open[group.title] = !group.open;
+    build();
+    if (list.scrollTop > index * ROW) { list.scrollTop = index * ROW; draw(); }
+  }
+  function reveal(entry) {
+    var index = items.indexOf(entry);
+    if (index < 0) { return; }
+    var top = index * ROW;
+    if (top < list.scrollTop + ROW || top + ROW > list.scrollTop + list.clientHeight) { list.scrollTop = Math.max(0, top - list.clientHeight / 3); }
+    draw();
+  }
+  function select(entry) {
+    current = entry;
+    draw();
+    show(entry.name, entry.places);
+  }
+  function regroup() {   // start with the group of the chosen name open, the others closed
+    open = {};
+    if (current) { open[groupOf(current)] = true; }
+    build();
+    list.scrollTop = 0;
+    if (current) { reveal(current); }
+  }
+
+  list.addEventListener("scroll", draw, {passive: true});
+  new ResizeObserver(draw).observe(list);
+  search.addEventListener("input", function () {
+    open = {};
+    if (!search.value.trim()) { regroup(); return; }
+    list.scrollTop = 0;
+    build();
   });
-  byId("sort").addEventListener("change", sort);
+  search.addEventListener("keydown", function (e) {   // Enter opens the exact match, or else the first one; arrows walk through the list
+    var visible = items.filter(function (x) { return !x.title; });
+    if (!visible.length) { return; }
+    if (e.key === "Enter") {
+      var text = fold(search.value);
+      select(visible.find(function (x) { return x.key === text; }) || visible[0]);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      var next = visible.indexOf(current) + (e.key === "ArrowDown" ? 1 : -1);
+      select(visible[Math.max(0, Math.min(visible.length - 1, next))]);
+    } else { return; }
+    reveal(current);
+  });
+  byId("grouping").addEventListener("change", function () { sort(); regroup(); });
+  byId("unique").addEventListener("change", function () { build(); if (current) { reveal(current); } });
 
   sort();
-  filter();
-  var start = entries.find(function (e) { return e.name === DATA.start; }) || entries[0];
-  if (start) { select(start); list.scrollTop = Math.max(0, start.button.offsetTop - list.offsetTop - 80); }
+  current = entries.find(function (e) { return e.name === DATA.start; }) || entries[0];
+  regroup();
+  select(current);
 })();
 </script>
 </body>

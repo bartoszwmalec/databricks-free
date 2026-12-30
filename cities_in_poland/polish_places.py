@@ -38,6 +38,7 @@ from road_maps import Legend, load_areas  # noqa: E402
 OSM_EXTRACT = "https://download.geofabrik.de/europe/poland-latest.osm.pbf"
 GEONAMES_ZIP = "https://download.geonames.org/export/zip/PL.zip"
 POST_CODE = re.compile(r"\d\d-\d\d\d")
+MAX_CODE_KM = 25  # a post code used further away from its other addresses is a typing error
 OTHER_CARRIERS = re.compile("inpost|orlen|dpd|dhl|gls")
 
 KTS_HEADER_ROWS = 3   # "KTS n" row, level description row, Kod/Nazwa/Nazwa dodatkowa row
@@ -270,20 +271,30 @@ def _last_resort_name(p):
     return stem and with_adjective(p.name, f"{stem}o-{adjective_stem(p.voivodeship)}i", genitive)
 
 
+def _is_repetitive(name, proposed):
+    """True for "Wielkopole Wielkopolskie": the adjective starts like a word that is already in the name."""
+    if not isinstance(proposed, str):
+        return False
+    starts = {word[:5] for word in re.split(r"[\s-]+", name.lower()) if len(word) >= 5}
+    return any(word[:5] in starts for word in re.split(r"[\s-]+", proposed[len(name):].lower()))
+
+
 # ---------------------------------------------------------------- proposing names
+
+TYPE_ORDER = {"miasto": 0, "wieś": 1}  # every other type (osada, kolonia, ...) comes after the villages
 
 def propose_names(places, taken, options):
     """places needs: name, place_type, gmina, powiat, voivodeship, population. Options are tried in the given order.
 
-    Cities rank before villages, then the bigger population wins; rank 1 keeps its name. Rows that already have a
+    Cities rank before villages and villages before settlements, then the bigger population wins; rank 1 keeps its name. Rows that already have a
     proposed_name are left as they are. An option is used only if no other place would get the same name (the one
-    keeping its name counts too) and nobody uses it already. Places left over after that (e.g. two villages with
+    keeping its name counts too), nobody uses it already and it is not repetitive ("Lipno Lipnowskie"). Places left over after that (e.g. two villages with
     one name in the same gmina) take the most local name still free, the biggest place first.
     proposed_name stays empty if nothing is free.
     """
     out = places.copy()
-    ranking = out.assign(is_village=out["place_type"] != "miasto").sort_values(
-        ["is_village", "population"], ascending=[True, False], na_position="last")
+    ranking = out.assign(type_order=out["place_type"].map(TYPE_ORDER).fillna(len(TYPE_ORDER))).sort_values(
+        ["type_order", "population"], ascending=[True, False], na_position="last")
     out["population_rank"] = ranking.groupby("name").cumcount() + 1
 
     if "proposed_name" not in out:
@@ -297,6 +308,7 @@ def propose_names(places, taken, options):
         col = f"name_by_{option}"
         out[col] = [NAME_OPTIONS[option](p) for p in out.itertuples(index=False)]
         ok = out["proposed_name"].isna() & out[col].notna() & ~out[col].duplicated(keep=False) & ~out[col].isin(taken)
+        ok &= ~pd.Series([_is_repetitive(*pair) for pair in zip(out["name"], out[col])], out.index)
         out.loc[ok, "proposed_name"] = out.loc[ok, col]
         out.loc[ok, "name_basis"] = option
         taken |= set(out.loc[ok, col])
@@ -304,7 +316,8 @@ def propose_names(places, taken, options):
     left = out[out["proposed_name"].isna()].sort_values("population_rank")
     for i, p in zip(left.index, left.itertuples(index=False)):
         candidates = [(getattr(p, f"name_by_{option}"), option) for option in reversed(options)]
-        for candidate, basis in [*candidates, (_last_resort_name(p), "powiat")]:
+        candidates.append((_last_resort_name(p), "powiat"))
+        for candidate, basis in sorted(candidates, key=lambda c: _is_repetitive(p.name, c[0])):  # repetitive ones last
             if isinstance(candidate, str) and candidate not in taken:
                 out.at[i, "proposed_name"], out.at[i, "name_basis"] = candidate, basis
                 taken.add(candidate)
@@ -336,10 +349,11 @@ def name_cities(cities, filled, population, year):
 
 
 def name_villages(places, city_names, residents, simc, city_year):
-    """Propose names for villages next to the cities, which keep their names from name_cities.
+    """Propose names for villages and settlements next to the cities, which keep their names from name_cities.
 
     A village keeps its name only if no city has it and it is the most populated village with that name.
     The others try voivodeship -> powiat -> gmina, always as an adjective ("Adamowo Jonieckie").
+    Settlements (osada, kolonia, ...) are named last, so they never change the name of a city or a village.
     """
     places = places.sort_values("simc").copy()
     from_cities = places["teryt"].where(places["place_type"] == "miasto").map
@@ -350,11 +364,16 @@ def name_villages(places, city_names, residents, simc, city_year):
     places["population"] = city_population.fillna(places["simc"].map(residents).astype("Int64"))
     year = pd.Series(CENSUS_YEAR, index=places.index, dtype="Int64").where(city_population.isna(), city_year)
     places["population_year"] = year.where(places["population"].notna())
-    places["proposed_name"] = from_cities(cities["proposed_name"])
-    places["name_basis"] = from_cities(cities["name_basis"])
+    places["proposed_name"] = from_cities(cities["proposed_name"]).astype("object")
+    places["name_basis"] = from_cities(cities["name_basis"]).astype("object")
 
-    # Also avoid the names of all other SIMC localities (settlements, colonies, parts of villages)
-    return propose_names(places, taken=simc["NAZWA"], options=list(NAME_OPTIONS))
+    # Also avoid the names of all other SIMC localities (e.g. parts of villages)
+    main = places["place_type"].isin(TYPE_ORDER)
+    named = propose_names(places[main], taken=simc["NAZWA"], options=list(NAME_OPTIONS))
+    if main.all():
+        return named
+    everything = pd.concat([named, places[~main]]).loc[places.index]
+    return propose_names(everything, taken=simc["NAZWA"], options=list(NAME_OPTIONS))
 
 
 def check_names(place_names):
@@ -638,27 +657,50 @@ def load_post_data(volume_dir):
     return pd.read_csv(codes_csv, dtype={"simc": str}), pd.read_csv(offices_csv), geonames
 
 
-def add_post_codes(place_names, post_codes, post_offices, geonames):
+def _km_to_code(rows, centres, prng):
+    """Distance from each place to the centre of its post code area (flat approximation, fine within Poland)."""
+    at = prng[["lat", "lon"]].reindex(rows["simc"]).set_index(rows.index)
+    centre = centres.reindex(rows["post_code"]).set_index(rows.index)
+    return (((at["lat"] - centre["lat"]) * 111.2) ** 2 + ((at["lon"] - centre["lon"]) * 68.5) ** 2) ** 0.5
+
+
+def add_post_codes(place_names, post_codes, post_offices, geonames, prng):
     """Add post_code, post_code_count, post_code_source, post_office and post_office_basis.
 
     A place gets the code that most of its addresses have in OpenStreetMap. GeoNames, matched by name and gmina, fills
-    in the places without such addresses. No open register names the post office of a code, so the town is worked out:
-    a city that uses the code, or else the town of a mapped post office, the gmina seat, the place with most addresses.
+    in the places without such addresses, or with only one or two that it contradicts. Codes used far away from the
+    place (MAX_CODE_KM) are typing errors and are ignored in both sources.
+    No open register names the post office of a code, so the town is worked out: a city that uses the code, or else
+    the town of a mapped post office, the gmina seat, the place with most addresses.
     """
     columns = ["simc", "name", "place_type", "gmina"]
-    used = post_codes.merge(place_names[columns], on="simc").sort_values(["addresses", "post_code"], ascending=[False, True])
-    simc = place_names["simc"]
-    code = simc.map(used.drop_duplicates("simc").set_index("simc")["post_code"])
-    count = simc.map(used[used["addresses"] >= 3].groupby("simc").size()).fillna(1)  # 1-2 addresses are often typos
-    in_osm = code.notna()
+    used = post_codes.merge(place_names[columns], on="simc")
+    located = used.join(prng[["lat", "lon"]], on="simc").dropna(subset=["lat"])
+    by_address = located.loc[located.index.repeat(located["addresses"].clip(upper=200))]
+    centres = by_address.groupby("post_code")[["lat", "lon"]].median()  # a mistyped code does not move the median
+    used = used[~(_km_to_code(used, centres, prng) > MAX_CODE_KM)]
+    used = used.sort_values(["addresses", "post_code"], ascending=[False, True])
 
-    keys = pd.MultiIndex.from_arrays([place_names["name"], place_names["teryt"].str[:6]])
-    backup = geonames.groupby(["name", "gmina_id"])["post_code"].agg(["min", "nunique"]).reindex(keys).set_index(place_names.index)
-    code = code.where(in_osm, backup["min"])
+    keys = place_names[columns].assign(gmina_id=place_names["teryt"].str[:6])
+    backup = geonames.drop_duplicates().merge(keys, on=["name", "gmina_id"])
+    backup["km"] = _km_to_code(backup, centres, prng)
+    backup = backup[~(backup["km"] > MAX_CODE_KM)].sort_values(["km", "post_code"])
+
+    simc = place_names["simc"]
+    main = used.drop_duplicates("simc").set_index("simc")
+    code = simc.map(main["post_code"])
+    other = simc.map(backup.drop_duplicates("simc").set_index("simc")["post_code"])
+    known = set(zip(backup["simc"], backup["post_code"]))
+    contradicted = other.notna() & pd.Series([pair not in known for pair in zip(simc, code)], simc.index)
+    in_osm = code.notna() & ~(contradicted & (simc.map(main["addresses"]) <= 2))
+    code = code.where(in_osm, other)
+    source = pd.Series("OpenStreetMap", simc.index).where(in_osm, "GeoNames").where(code.notna())
+
+    count = simc.map(used[used["addresses"] >= 3].groupby("simc").size()).fillna(1)  # 1-2 addresses are often typos
+    other_count = simc.map(backup.groupby("simc").size())
     # Many addresses in big cities have no SIMC id in OpenStreetMap, so a city gets the higher of the two counts
-    low = ~in_osm | ((place_names["place_type"] == "miasto") & (backup["nunique"] > count))
-    count = count.mask(low, backup["nunique"])
-    source = pd.Series("OpenStreetMap", place_names.index).where(in_osm, "GeoNames").where(code.notna())
+    low = ~in_osm | ((place_names["place_type"] == "miasto") & (other_count > count))
+    count = count.mask(low, other_count)
 
     only_geonames = place_names.loc[~in_osm & code.notna(), columns].assign(post_code=code, addresses=1)
     used = pd.concat([used, only_geonames])
@@ -674,7 +716,7 @@ def add_post_codes(place_names, post_codes, post_offices, geonames):
         towns.update({c: (name, basis) for c, name in rows.drop_duplicates("post_code")[["post_code", "name"]].itertuples(index=False)})
     office = code.map(towns)
     return place_names.assign(
-        post_code=code, post_code_count=count.astype("Int64"), post_code_source=source,
+        post_code=code, post_code_count=count.where(code.notna()).astype("Int64"), post_code_source=source,
         post_office=office.str[0], post_office_basis=office.str[1],
     )
 
@@ -809,7 +851,7 @@ def _name_legend(name, points):
     )
     note = '<div style="margin-top:6px;color:#555">Zoom in to see all labels. Point at a place for details, click to pin them.</div>'
     title = f"<b>{html.escape(name)}</b>: {len(points)} {'place' if len(points) == 1 else 'places'}"
-    return Legend(f"{title}{rows}{note}", 250, 1.4)
+    return Legend(f'<details open><summary style="cursor:pointer">{title}</summary>{rows}{note}</details>', 250, 1.4)
 
 
 def _post_code_text(p):
